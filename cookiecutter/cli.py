@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
@@ -88,6 +89,7 @@ def list_installed_templates(
 @click.version_option(__version__, '-V', '--version', message=version_msg())
 @click.argument('template', required=False)
 @click.argument('extra_context', nargs=-1, callback=validate_extra_context)
+@click.option('--history', is_flag=True, help='Show recently used templates.')
 @click.option(
     '--no-input',
     is_flag=True,
@@ -168,6 +170,7 @@ def list_installed_templates(
     is_flag=True,
     help='Do not delete project folder on failure',
 )
+
 def main(
     template: str,
     extra_context: dict[str, Any],
@@ -186,16 +189,30 @@ def main(
     replay_file: str | None,
     list_installed: bool,
     keep_project_on_failure: bool,
+    history: bool,  
 ) -> None:
-    """Create a project from a Cookiecutter project template (TEMPLATE).
-
-    Cookiecutter is free and open source software, developed and managed by
-    volunteers. If you would like to help out or fund the project, please get
-    in touch at https://github.com/cookiecutter/cookiecutter.
-    """
-    # Commands that should work without arguments
+    """Create a project from a Cookiecutter project template (TEMPLATE)."""
+    
     if list_installed:
         list_installed_templates(default_config, config_file)
+        sys.exit(0)
+
+    # ==============================================================================
+    # 💡 [الميزة 2: عرض سجل القوالب]
+    # التفسير: وضعنا هذا الشرط هنا لأنه أمر مستقل تماماً (Standalone Command).
+    # إذا طلب المستخدم العرض عبر `cookiecutter --history` فإنه لا يمرر اسم قالب (template)،
+    # وبالتالي يجب معالجة الطلب وعرض المحتويات والخروج فوراً بـ sys.exit(0) قبل التحقق من وجود الوسائط الأخرى.
+    # ==============================================================================
+    if history:
+        history_file = os.path.expanduser('~/.cookiecutter_history')
+        if os.path.exists(history_file):
+            click.echo('📜 Recently Used Templates:')
+            with open(history_file, 'r') as f:
+                templates = f.readlines()
+                for idx, t in enumerate(templates, 1):
+                    click.echo(f"{idx}. {t.strip()}")
+        else:
+            click.echo('✉️ No template history found yet.')
         sys.exit(0)
 
     # Raising usage, after all commands that should work without args.
@@ -205,8 +222,6 @@ def main(
 
     configure_logger(stream_level='DEBUG' if verbose else 'INFO', debug_file=debug_file)
 
-    # If needed, prompt the user to ask whether or not they want to execute
-    # the pre/post hooks.
     if accept_hooks == "ask":
         _accept_hooks = click.confirm("Do you want to execute hooks?")
     else:
@@ -216,22 +231,104 @@ def main(
         replay = replay_file
 
     try:
-        cookiecutter(
+        from cookiecutter.config import get_user_config
+        from cookiecutter.repository import determine_repo_dir
+        from cookiecutter.main import generate_context, prompt_for_config, load
+
+        config_dict = get_user_config(config_file=config_file, default_config=default_config)
+        repo_dir, cleanup = determine_repo_dir(
             template,
-            checkout,
-            no_input,
-            extra_context=extra_context,
-            replay=replay,
-            overwrite_if_exists=overwrite_if_exists,
-            output_dir=output_dir,
-            config_file=config_file,
-            default_config=default_config,
+            abbreviations=config_dict['abbreviations'],
+            clone_to_dir=config_dict['cookiecutters_dir'],
+            checkout=checkout,
+            no_input=no_input,
             password=os.environ.get('COOKIECUTTER_REPO_PASSWORD'),
             directory=directory,
+        )
+
+        context_file = os.path.join(repo_dir, 'cookiecutter.json')
+        # 1. جلب الـ context الخام من الملف
+        raw_context = generate_context(
+            context_file=context_file,
+            default_context=config_dict['default_context'],
+            extra_context=extra_context,
+        )
+        
+        # 2. معالجة الـ context بناءً على وضع التشغيل (Replay أو عادي أو No-Input)
+        if replay:
+            if isinstance(replay, bool):
+                context = load(repo_dir, context_file)
+            else:
+                path, filename = os.path.split(replay)
+                context = load(path, filename)
+        else:
+            # تغليفه مؤقتاً لتفهمه دالة الأسئلة في حالة وجود مدخلات
+            wrapped_context = {'cookiecutter': raw_context} if 'cookiecutter' not in raw_context else raw_context
+            context = prompt_for_config(wrapped_context, no_input)
+
+        # ==============================================================================
+        # 🔥 التعديل الجوهري هنا: تأمين التغليف للحالتين (العادية والـ --no-input)
+        # ==============================================================================
+        if 'cookiecutter' not in context:
+            context = {'cookiecutter': context}
+
+        # --------------------------------------------------------------------------
+        # ---- [الميزة 1: سؤال التأكيد] ----
+        # --------------------------------------------------------------------------
+        if not no_input:
+            if not click.confirm('\nDo you want to create this project?', default=True):
+                click.echo('❌ Operation cancelled by the user.')
+                sys.exit(0)
+
+        # ==============================================================================
+        # 💡 [الميزة 3: بدء مؤقت حساب وقت التنفيذ للإنشاء]
+        # التفسير: نضع التوقيت مباشرةً قبل دالة `generate_files` لأنها الدالة المسؤولة عن
+        # العمل الفعلي (إنشاء المجلدات، نسخ الملفات، وتوليد القوالب باستخدام Jinja2).
+        # حساب الوقت هنا يعطي القراءة الدقيقة لوقت التوليد الفعلي مستثنياً وقت انتظار مدخلات المستخدم.
+        # ==============================================================================
+        start_time = time.time()
+
+        from cookiecutter.generate import generate_files
+        generate_files(
+            repo_dir=repo_dir,
+            context=context,
+            output_dir=output_dir,
+            overwrite_if_exists=overwrite_if_exists,
             skip_if_file_exists=skip_if_file_exists,
             accept_hooks=_accept_hooks,
             keep_project_on_failure=keep_project_on_failure,
         )
+
+        # ==============================================================================
+        # 💡 [تابع الميزة 3: إنهاء الحساب وطباعة وقت التنفيذ]
+        # التفسير: بمجرد انتهاء دالة `generate_files` بنجاح وبدون استثناءات (Exceptions)،
+        # نقوم بأخذ طابع الوقت الحالي وطرحه من وقت البداية، ثم عرضه للمستخدم مع رسالة النجاح.
+        # ==============================================================================
+        end_time = time.time()
+        execution_time = end_time - start_time
+        click.echo(f'✨ Project generated successfully.')
+        click.echo(f'⏱️ Execution Time: {execution_time:.2f} seconds')
+
+        # ==============================================================================
+        # 💡 [تابع الميزة 2: حفظ القالب المستخدم في السجل بعد النجاح]
+        # التفسير: لا نقوم بحفظ القالب في السجل إلا بعد نجاح التوليد تماماً للتأكد من
+        # أن القالب صالح وخالٍ من الأخطاء. نفتح الملف بوضعية الإضافة 'a' لحفظ المسار،
+        # مع التحقق أولاً لتفادي تكرار نفس القالب داخل السجل.
+        # ==============================================================================
+        history_file = os.path.expanduser('~/.cookiecutter_history')
+        existing_history = []
+        if os.path.exists(history_file):
+            with open(history_file, 'r') as f:
+                existing_history = [line.strip() for line in f.readlines()]
+        
+        if template not in existing_history:
+            with open(history_file, 'a') as f:
+                f.write(f"{template}\n")
+
+    except Exception as e:
+        click.echo(e)
+        sys.exit(1)
+
     except (
         ContextDecodingException,
         OutputDirExistsException,
